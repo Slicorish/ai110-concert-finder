@@ -1,5 +1,7 @@
 # 🎵 Concert Finder
 
+[![Open in Streamlit](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://ai110-concert-finder-saniyalicorish.streamlit.app/)
+
 **Tell it your music taste, get artists you'd like who are touring near you, with tickets, top tracks and their latest setlist.**
 
 Concert Finder is my final project for CodePath's AI110 (Applied AI) course. It extends my earlier [VibeMatcher](https://github.com/Slicorish/vibematcher-music-recommender) recommender into a multi-tool AI pipeline: it scores 3,042 real Spotify songs against a taste profile, ranks artists, then calls SeatGeek, Spotify and setlist.fm to build a concert plan. An optional Gemini agent can decide the tool calls on its own.
@@ -35,9 +37,10 @@ More detail is in the [full README](music_recommender_startercode/README.md#refl
 cd music_recommender_startercode
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
+cp .env.example .env                       # then add your API keys (all optional)
 streamlit run app.py                       # web app (demo mode works with no API keys)
 python3 -m src.main festival_edm --demo    # CLI with sample data
 python3 -m pytest                          # 127 tests, no network needed
 ```
 
-API keys (Spotify, SeatGeek, setlist.fm, Gemini) are optional; see the [full README](music_recommender_startercode/README.md) for setup, sample output, evaluation results and the [model card](music_recommender_startercode/model_card.md).
+`.env.example` lists the variables the app reads: `GEMINI_API_KEY`, `GEMINI_MODEL`, `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET`, `SPOTIFY_REDIRECT_URI`, `SEATGEEK_CLIENT_ID`, `SEATGEEK_CLIENT_SECRET`, `SEATGEEK_MOCK` and `SETLISTFM_API_KEY`. Leave any of them empty to skip that service. API keys (Spotify, SeatGeek, setlist.fm, Gemini) are optional; see the [full README](music_recommender_startercode/README.md) for setup, sample output, evaluation results and the [model card](music_recommender_startercode/model_card.md).
