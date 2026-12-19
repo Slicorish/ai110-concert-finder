@@ -13,6 +13,7 @@ keys. It turns on by default when the keys aren't set.
 """
 
 import base64
+import logging
 import re
 from pathlib import Path
 
@@ -29,6 +30,11 @@ from src.recommender import load_catalog, recommend_songs
 MAX_REASONS = 4
 MAX_SETLIST_SONGS = 10
 STATE_RE = re.compile(r"^[A-Za-z]{2}$")
+TRY_AGAIN = "Try again in a minute, or turn on **Demo mode** in the sidebar to see sample results."
+
+# Unexpected errors are shown as a short st.error; the traceback goes to the
+# terminal through this logger so it can still be debugged.
+log = logging.getLogger("concert_finder")
 
 st.set_page_config(page_title="Concert Finder", page_icon="🎵", layout="wide")
 
@@ -141,7 +147,12 @@ with st.sidebar:
     alerts_on = st.toggle("Highlight new shows", value=True,
                           help="Flags shows you haven't seen before for this profile.")
 
-songs = catalog()
+try:
+    songs = catalog()
+except Exception:
+    log.exception("loading the song catalog failed")
+    st.error("Couldn't load the song catalog. Please refresh the page.")
+    st.stop()
 prefs = PROFILES[profile]
 
 st.title("Concert Finder")
@@ -184,7 +195,7 @@ def show_alerts(report):
     else:
         st.caption("🔔 No new shows since your last check.")
     for artist, err in a.errors.items():
-        st.caption(f"Couldn't check {artist} for new shows: {err}")
+        st.caption(f"Couldn't check {artist} for new shows right now.")
 
 
 def show_artist(r, location: str):
@@ -205,7 +216,7 @@ def show_artist(r, location: str):
             st.markdown("**🎟️ Upcoming shows**")
             c = r.concerts
             if not c.get("ok"):
-                st.caption(f"Couldn't check shows: {c.get('error')}")
+                st.caption("Couldn't check shows right now.")
             elif not r.events:
                 st.caption(f"No shows listed {location}.")
             else:
@@ -228,7 +239,7 @@ def show_artist(r, location: str):
 
 def show_setlist(sl):
     if not sl.get("ok"):
-        st.caption(f"Setlist unavailable: {sl.get('error')}")
+        st.caption("Setlist unavailable right now.")
         return
     s = sl.get("setlist")
     if sl.get("source") == "setlist.fm" and s:
@@ -242,6 +253,37 @@ def show_setlist(sl):
         with st.expander("Live playlists"):
             st.caption("No recent setlist found, so here are playlists instead.")
             st.markdown("\n".join(f"- [{p['name']}]({p['url']})" for p in sl["playlists"]))
+
+
+def show_report(report):
+    result = report.result
+    if report.demo:
+        st.warning("**Demo mode:** shows, dates and links are sample data.")
+    show_alerts(report)
+
+    # Every successful SeatGeek lookup adds an entry (even an empty one), so
+    # an empty dict means every lookup failed, not that nobody is touring.
+    seatgeek_down = result.no_shows_found and not result.events_by_artist
+    if seatgeek_down:
+        st.error(f"Couldn't reach SeatGeek to check for concerts. {TRY_AGAIN}")
+    elif not result.reports:
+        st.error(f"Couldn't confirm any of the recommended artists on Spotify. {TRY_AGAIN}")
+    elif result.no_shows_found and zip_code:
+        st.error(f"No concerts found {result.location}. Try a larger radius or a different ZIP code. "
+                 "Here are your best matches anyway.")
+    elif result.no_shows_found:
+        st.info(f"None of your top artists have shows listed {result.location}. "
+                "Here are your best matches anyway.")
+    for r in result.reports:
+        show_artist(r, result.location)
+
+    if result.skipped:
+        with st.expander(f"Why {len(result.skipped)} higher-ranked artist(s) were skipped"):
+            st.caption("Artists are checked in ranking order. An artist is skipped when they have no "
+                       "upcoming shows, or when we couldn't confirm them on Spotify.")
+            st.dataframe(pd.DataFrame([{"Rank": s.rank, "Artist": s.artist, "Reason": s.reason}
+                                       for s in result.skipped]),
+                         hide_index=True, width="stretch")
 
 
 with tab_concerts:
@@ -266,6 +308,11 @@ with tab_concerts:
                 final = None
                 st.error(f"The agent didn't finish: {e}. Press **Find concerts** to try again, "
                          "or turn off the Gemini toggle to use the fixed pipeline.")
+            except Exception:
+                log.exception("agent run failed")
+                final = None
+                st.error("Gemini isn't responding right now. Turn off the Gemini toggle to use "
+                         "the standard search, or try again in a minute.")
         if final:
             if fallback:
                 st.info(f"Gemini fallback: {fallback}")
@@ -273,33 +320,18 @@ with tab_concerts:
             st.caption(f"{calls} tool calls · trace saved to logs/agent_traces.md")
     else:
         msg = "Building sample results…" if demo else "Checking SeatGeek, Spotify and setlist.fm…"
+        report = None
         with st.spinner(msg):
             try:
                 report = cached_report(profile, city, state, want, alerts_on, demo, zip_code, radius)
             except ProfileError as e:  # also checked above; kept as a backstop
                 st.error(str(e))
-                st.stop()
-        result = report.result
-        if report.demo:
-            st.warning("**Demo mode:** shows, dates and links are sample data.")
-        show_alerts(report)
-
-        if not result.reports:
-            st.error("None of the recommended artists could be confirmed on Spotify, so none are shown. "
-                     "See below for why.")
-        elif result.no_shows_found:
-            st.info(f"None of your top artists have shows listed {result.location}. "
-                    "Here are your best matches anyway.")
-        for r in result.reports:
-            show_artist(r, result.location)
-
-        if result.skipped:
-            with st.expander(f"Why {len(result.skipped)} higher-ranked artist(s) were skipped"):
-                st.caption("Artists are checked in ranking order. An artist is skipped when they have no "
-                           "upcoming shows, or when we couldn't confirm them on Spotify.")
-                st.dataframe(pd.DataFrame([{"Rank": s.rank, "Artist": s.artist, "Reason": s.reason}
-                                           for s in result.skipped]),
-                             hide_index=True, width="stretch")
+            except Exception:
+                # Not cached (Streamlit doesn't cache exceptions), so pressing the button retries.
+                log.exception("concert search failed")
+                st.error(f"Something went wrong while searching for concerts. {TRY_AGAIN}")
+        if report:
+            show_report(report)
 
 
 # --- top artists / songs (no API calls) --------------------------------------

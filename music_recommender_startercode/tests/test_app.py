@@ -57,3 +57,53 @@ def test_invalid_zip_is_rejected():
     at = demo_app(text={0: "LA"})
     assert not at.exception
     assert "isn't a ZIP code" in at.error[0].value
+
+
+# --- friendly errors: failures show a short st.error, never a traceback -------
+
+def _patched_app(monkeypatch, fake_run_report, **inputs):
+    import streamlit as st
+    st.cache_data.clear()  # don't reuse a cached report from another test
+    monkeypatch.setattr("src.pipeline.run_report", fake_run_report)
+    at = demo_app(**inputs)
+    at.button[0].click().run()
+    return at
+
+
+def _report(near=None, events_by_artist=None, with_artist=True):
+    from src.artists import recommend_artists
+    from src.pipeline import ArtistReport, PipelineResult, Report
+    from src.profiles import PROFILES
+    from src.recommender import load_catalog
+
+    reports = []
+    if with_artist:
+        pick = recommend_artists(PROFILES["metalhead"], load_catalog(), k=3)[0]
+        reports = [ArtistReport(1, pick, {"ok": True, "events": []}, {"ok": False}, {"ok": False})]
+    result = PipelineResult("metalhead", None, None, reports, no_shows_found=True,
+                            events_by_artist=events_by_artist or {}, near=near)
+    return Report(result, alerts=None, demo=False)
+
+
+def test_unexpected_pipeline_crash_shows_friendly_error(monkeypatch):
+    def boom(*args, **kwargs):
+        raise RuntimeError("secret internal detail")
+    at = _patched_app(monkeypatch, boom, profile="metalhead", text={0: "90012"})
+    assert not at.exception
+    assert "Something went wrong" in at.error[0].value
+    assert "secret internal detail" not in at.error[0].value
+    assert len(at.tabs) == 3  # the other tabs still render
+
+
+def test_seatgeek_down_is_reported_as_an_error(monkeypatch):
+    at = _patched_app(monkeypatch, lambda *a, **k: _report(with_artist=False), profile="metalhead")
+    assert not at.exception
+    assert "Couldn't reach SeatGeek" in at.error[0].value
+
+
+def test_zip_with_no_shows_shows_error(monkeypatch):
+    fake = lambda *a, **k: _report(near="within 50 mi of 99950", events_by_artist={"Alice Cooper": []})
+    at = _patched_app(monkeypatch, fake, profile="metalhead", text={0: "99950"})
+    assert not at.exception
+    assert "No concerts found within 50 mi of 99950" in at.error[0].value
+    assert len(at.subheader) == 1  # best matches are still shown
