@@ -189,21 +189,47 @@ def test_agent_stops_after_max_steps_and_logs_errors(tmp_path):
 def test_agent_falls_back_when_model_overloaded(tmp_path, monkeypatch):
     # Fixed names, so a GEMINI_MODEL override in .env doesn't change the test.
     monkeypatch.setattr(agent.config, "GEMINI_FALLBACK_MODEL", "fallback-model")
-    class Overloaded(Exception):
-        code = 503
-
-    class Busy(FakeGemini):
-        def _generate(self, model, contents, config):
-            self.requests.append(model)
-            if model == "main-model":
-                raise Overloaded("This model is currently experiencing high demand")
-            return self.turns.pop(0)
-    busy = Busy([model_turn(types.Part(text="done"))])
-    busy.models = SimpleNamespace(generate_content=busy._generate)
+    monkeypatch.setattr(agent, "_primary_down_until", 0.0)  # restored after the test
+    busy = Busy([model_turn(types.Part(text="done"))] * 2)
     run = agent.run_agent(PROFILE, client=busy, model="main-model", trace_path=tmp_path / "t.md")
     assert run.final == "done" and run.model == "fallback-model"
     assert busy.requests == ["main-model", "fallback-model"]
     assert "Fallback:" in (tmp_path / "t.md").read_text()
+
+    # The main model gets the short timeout; the fallback keeps the client default.
+    assert busy.timeouts == [agent.config.GEMINI_PRIMARY_TIMEOUT_SECONDS * 1000, None]
+
+    # The next run skips the main model while it's cooling down.
+    busy.requests.clear()
+    run = agent.run_agent(PROFILE, client=busy, model="main-model", trace_path=tmp_path / "t.md")
+    assert run.final == "done" and busy.requests == ["fallback-model"]
+    assert "a few minutes ago" in run.fallback_reason
+
+
+class Overloaded(Exception):
+    code = 503
+
+
+class Busy(FakeGemini):
+    """main-model is always overloaded; records each request's model and timeout."""
+
+    def __init__(self, turns):
+        super().__init__(turns)
+        self.timeouts = []
+
+    def _generate(self, model, contents, config):
+        self.requests.append(model)
+        self.timeouts.append(config.http_options.timeout if config.http_options else None)
+        if model == "main-model":
+            raise Overloaded("This model is currently experiencing high demand")
+        return self.turns.pop(0)
+
+
+def test_agent_stops_at_the_run_deadline(tmp_path):
+    loop = FakeGemini([model_turn(call("recommend_artists_for_profile", profile=PROFILE))] * 5)
+    run = agent.run_agent(PROFILE, client=loop, deadline_seconds=0, trace_path=tmp_path / "t.md")
+    assert run.stop_reason == "stopped after 0 s without a final answer"
+    assert run.tool_calls == 1  # the first turn always runs
 
 
 def test_agent_tools_validate_input():

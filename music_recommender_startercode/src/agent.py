@@ -34,6 +34,12 @@ MAX_STEPS = 15          # model turns per run; each turn may call several tools
 WANT = 3                # artists with shows the agent should aim for
 MAX_CANDIDATES = 10     # how far down the ranking it may look
 TRACE_RESULT_CHARS = 1200
+RUN_DEADLINE_SECONDS = 120   # no new model turn starts after this, so a slow run can't hang the app
+FALLBACK_COOLDOWN_SECONDS = 600  # after the main model fails, later runs start on the fallback for this long
+
+# time.monotonic() until which runs skip straight to the fallback model.
+# Module-level so it carries across runs in the same process (the Streamlit app).
+_primary_down_until = 0.0
 
 
 def _songs() -> List[Dict]:
@@ -252,17 +258,38 @@ def _is_overloaded(e: Exception) -> bool:
     return "timeout" in type(e).__name__.lower() or "timed out" in str(e).lower()
 
 
+def _with_timeout(gen_config, seconds: int):
+    from google.genai import types
+
+    return gen_config.model_copy(update={"http_options": types.HttpOptions(timeout=seconds * 1000)})
+
+
 def _generate(client, run, contents, gen_config):
     """
     Calls Gemini with run.model. If that model is overloaded or times out,
     switches the rest of the run to config.GEMINI_FALLBACK_MODEL (once).
+
+    While a fallback is available, the main model gets a shorter timeout
+    (GEMINI_PRIMARY_TIMEOUT_SECONDS), and after it fails, runs in the next
+    FALLBACK_COOLDOWN_SECONDS start on the fallback without trying it.
     """
-    try:
+    global _primary_down_until
+    fallback = config.GEMINI_FALLBACK_MODEL
+    can_fall_back = bool(fallback) and run.model != fallback
+
+    if can_fall_back and time.monotonic() < _primary_down_until:
+        run.fallback_reason = f"{run.model} was unavailable a few minutes ago; used {fallback}"
+        run.model = fallback
         return client.models.generate_content(model=run.model, contents=contents, config=gen_config)
+
+    try:
+        first_config = _with_timeout(gen_config, config.GEMINI_PRIMARY_TIMEOUT_SECONDS) if can_fall_back \
+            else gen_config
+        return client.models.generate_content(model=run.model, contents=contents, config=first_config)
     except Exception as e:  # noqa: BLE001 - re-raised unless we can fall back
-        fallback = config.GEMINI_FALLBACK_MODEL
-        if not fallback or run.model == fallback or not _is_overloaded(e):
+        if not can_fall_back or not _is_overloaded(e):
             raise
+        _primary_down_until = time.monotonic() + FALLBACK_COOLDOWN_SECONDS
         run.fallback_reason = f"{run.model} unavailable ({_describe_error(e)}); switched to {fallback}"
         run.model = fallback
         return client.models.generate_content(model=run.model, contents=contents, config=gen_config)
@@ -294,6 +321,7 @@ def run_agent(
     model: str = config.GEMINI_MODEL,
     max_steps: int = MAX_STEPS,
     trace_path: Optional[Path] = TRACE_PATH,
+    deadline_seconds: int = RUN_DEADLINE_SECONDS,
 ) -> AgentRun:
     """
     Runs the function-calling loop until the model answers without calling a
@@ -308,7 +336,11 @@ def run_agent(
         gen_config = _generation_config(client)
         contents = [types.Content(role="user", parts=[types.Part(text=user_prompt(profile, city, state))])]
 
+        started = time.monotonic()
         for number in range(1, max_steps + 1):
+            if number > 1 and time.monotonic() - started > deadline_seconds:
+                run.stop_reason = f"stopped after {deadline_seconds} s without a final answer"
+                break
             response = _generate(client, run, contents, gen_config)
             candidate = (response.candidates or [None])[0]
             if candidate is None or candidate.content is None:
